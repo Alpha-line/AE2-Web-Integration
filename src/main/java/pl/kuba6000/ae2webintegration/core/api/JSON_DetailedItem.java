@@ -7,4 +7,6 @@ public class JSON_DetailedItem {
     public String itemname;
     public long quantity;
     public boolean craftable;
+    /** Icon key ("atlasVersion/elementId"), served at /iconimg/{icon}.png. Null when no icon is available. */
+    public String icon;
 }

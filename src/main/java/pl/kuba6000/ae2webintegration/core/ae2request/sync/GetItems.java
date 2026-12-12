@@ -5,6 +5,7 @@ import java.util.Map;
 
 import pl.kuba6000.ae2webintegration.core.AE2Controller;
 import pl.kuba6000.ae2webintegration.core.api.JSON_DetailedItem;
+import pl.kuba6000.ae2webintegration.core.icons.IconCache;
 import pl.kuba6000.ae2webintegration.core.interfaces.IAEGrid;
 import pl.kuba6000.ae2webintegration.core.interfaces.IItemList;
 import pl.kuba6000.ae2webintegration.core.interfaces.IItemStack;
@@ -27,6 +28,7 @@ public class GetItems extends ISyncedRequest {
         IItemList storageList = storageGrid.web$getItemStorageList();
         AE2Controller.hashcodeToAEItemStack.clear();
         ArrayList<JSON_DetailedItem> items = new ArrayList<>();
+        boolean withIcons = IconCache.isActive();
         for (IItemStack stack : storageList) {
             int hash;
             AE2Controller.hashcodeToAEItemStack.put(hash = stack.hashCode(), stack);
@@ -36,6 +38,7 @@ public class GetItems extends ISyncedRequest {
             detailedItem.quantity = stack.web$getStackSize();
             detailedItem.craftable = stack.web$isCraftable();
             detailedItem.hashcode = hash;
+            if (withIcons) detailedItem.icon = IconCache.getIconKey(stack);
             items.add(detailedItem);
         }
         setData(items);

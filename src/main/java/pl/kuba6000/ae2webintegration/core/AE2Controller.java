@@ -44,11 +44,11 @@ import pl.kuba6000.ae2webintegration.core.ae2request.sync.CancelCPU;
 import pl.kuba6000.ae2webintegration.core.ae2request.sync.GetCPU;
 import pl.kuba6000.ae2webintegration.core.ae2request.sync.GetCPUList;
 import pl.kuba6000.ae2webintegration.core.ae2request.sync.GetGridList;
-import pl.kuba6000.ae2webintegration.core.ae2request.sync.GetIcons;
 import pl.kuba6000.ae2webintegration.core.ae2request.sync.GetItems;
 import pl.kuba6000.ae2webintegration.core.ae2request.sync.ISyncedRequest;
 import pl.kuba6000.ae2webintegration.core.ae2request.sync.Job;
 import pl.kuba6000.ae2webintegration.core.ae2request.sync.Order;
+import pl.kuba6000.ae2webintegration.core.icons.IconCache;
 import pl.kuba6000.ae2webintegration.core.interfaces.IAE;
 import pl.kuba6000.ae2webintegration.core.interfaces.IItemStack;
 import pl.kuba6000.ae2webintegration.core.utils.HTTPUtils;
@@ -138,7 +138,7 @@ public class AE2Controller {
         server.createContext("/get", new SyncedRequestHandler(GetCPU.class));
         server.createContext("/cancelcpu", new SyncedRequestHandler(CancelCPU.class));
         server.createContext("/items", new SyncedRequestHandler(GetItems.class));
-        server.createContext("/icon", new SyncedRequestHandler(GetIcons.class));
+        server.createContext("/iconimg/", new IconImageHandler());
         server.createContext("/order", new SyncedRequestHandler(Order.class));
         server.createContext("/job", new SyncedRequestHandler(Job.class));
         server.createContext("/trackinghistory", new ASyncRequestHandler(GetTrackingHistory.class));
@@ -608,6 +608,73 @@ public class AE2Controller {
             }
 
             t.sendResponseHeaders(400, -1);
+        }
+
+    }
+
+    /**
+     * Serves item icons as raw PNG from the atlas: /iconimg/{atlasVersion}/{elementId}.png
+     * Runs on the HTTP thread (never on the server tick). Responses are immutable for a given atlas
+     * version, so the browser caches them and never asks twice.
+     */
+    static class IconImageHandler implements HttpHandler {
+
+        private static final String PREFIX = "/iconimg/";
+
+        @Override
+        public void handle(HttpExchange t) throws IOException {
+            if (preHTTPHandler(t)) return;
+
+            String path = t.getRequestURI()
+                .getPath();
+            String version = null;
+            int elementId = -1;
+            if (path.startsWith(PREFIX) && path.endsWith(".png")) {
+                String key = path.substring(PREFIX.length(), path.length() - ".png".length());
+                int slash = key.indexOf('/');
+                if (slash > 0) {
+                    version = key.substring(0, slash);
+                    try {
+                        elementId = Integer.parseInt(key.substring(slash + 1));
+                    } catch (NumberFormatException ignored) {}
+                }
+            }
+
+            if (version == null || elementId < 0) {
+                t.sendResponseHeaders(404, -1);
+                t.close();
+                return;
+            }
+
+            String etag = "\"" + version + "-" + elementId + "\"";
+            List<String> ifNoneMatch = t.getRequestHeaders()
+                .get("If-None-Match");
+            if (ifNoneMatch != null && ifNoneMatch.stream()
+                .anyMatch(h -> h.contains(etag)) && version.equals(IconCache.getVersion())) {
+                t.getResponseHeaders()
+                    .set("ETag", etag);
+                t.sendResponseHeaders(304, -1);
+                t.close();
+                return;
+            }
+
+            byte[] png = IconCache.readPng(version, elementId);
+            if (png == null) {
+                t.sendResponseHeaders(404, -1);
+                t.close();
+                return;
+            }
+
+            t.getResponseHeaders()
+                .set("Content-Type", "image/png");
+            t.getResponseHeaders()
+                .set("Cache-Control", "private, max-age=31536000, immutable");
+            t.getResponseHeaders()
+                .set("ETag", etag);
+            t.sendResponseHeaders(200, png.length);
+            OutputStream os = t.getResponseBody();
+            os.write(png);
+            os.close();
         }
 
     }

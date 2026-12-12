@@ -5,14 +5,17 @@ import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.lang.reflect.Type;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.stream.Collectors;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.zip.CRC32;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
@@ -24,13 +27,34 @@ import com.google.common.reflect.TypeToken;
 import com.google.gson.Gson;
 
 import pl.kuba6000.ae2webintegration.core.AE2WebIntegration;
+import pl.kuba6000.ae2webintegration.core.interfaces.IItemStack;
 
 public class IconCache {
 
-    private static Path atlasZipFile;
-    private static ZipFile zipFile;
+    private static final int NO_ICON = -1;
 
-    private static List<IconInfo> loadedIcons = new ArrayList<>();
+    private static Path atlasZipFile;
+
+    /** Immutable snapshot of the loaded atlas, swapped atomically on reload. */
+    private static final class AtlasState {
+
+        final ZipFile zip;
+        final Map<String, List<IconInfo>> byRegistry;
+        final String version;
+        final int size;
+
+        AtlasState(ZipFile zip, Map<String, List<IconInfo>> byRegistry, String version, int size) {
+            this.zip = zip;
+            this.byRegistry = byRegistry;
+            this.version = version;
+            this.size = size;
+        }
+    }
+
+    private static volatile AtlasState state = null;
+
+    /** AE stack hashcode -> atlas element id (or NO_ICON). Cleared on every reload. */
+    private static final ConcurrentHashMap<Integer, Integer> resolvedIcons = new ConcurrentHashMap<>();
 
     public static void init(final File configDir) {
         atlasZipFile = configDir.toPath()
@@ -39,139 +63,204 @@ public class IconCache {
     }
 
     public static int loadCache() {
-        loadedIcons.clear();
+        AtlasState newState = null;
+        int result;
 
         if (Files.exists(atlasZipFile)) {
-            return loadAtlas(atlasZipFile);
+            newState = loadAtlas(atlasZipFile);
+            result = newState == null ? -1 : newState.size;
         } else {
             AE2WebIntegration.LOG.atWarn()
                 .log(
                     "Error while loading icon cache : {} not found",
                     atlasZipFile.toFile()
                         .getAbsolutePath());
-            return -1;
+            result = -1;
         }
+
+        AtlasState oldState = state;
+        state = newState;
+        resolvedIcons.clear();
+
+        if (oldState != null) {
+            try {
+                oldState.zip.close();
+            } catch (IOException e) {
+                AE2WebIntegration.LOG.atWarn()
+                    .withThrowable(e)
+                    .log("Error while closing previous icon atlas");
+            }
+        }
+        return result;
     }
 
-    private static int loadAtlas(final Path zipPath) {
-
-        String jsonIn;
-
+    private static AtlasState loadAtlas(final Path zipPath) {
+        ZipFile zip = null;
         try {
-            if (zipFile != null) {
-                zipFile.close();
+            zip = new ZipFile(zipPath.toFile());
+
+            ZipEntry infoEntry = zip.getEntry("info.json");
+            if (infoEntry == null) {
+                throw new IOException("info.json not found inside " + zipPath);
+            }
+            byte[] infoBytes;
+            try (InputStream is = zip.getInputStream(infoEntry)) {
+                infoBytes = readAllBytes(is);
             }
 
-            zipFile = new ZipFile(zipPath.toFile());
-
-            jsonIn = new String(readAllBytes(zipFile.getInputStream(zipFile.getEntry("info.json"))));
             Type listType = new TypeToken<List<IconInfo>>() {}.getType();
-            loadedIcons = new Gson().fromJson(jsonIn, listType);
-            loadedIcons.forEach(IconInfo::extractNbtInfos);
-            return loadedIcons.size();
+            List<IconInfo> icons = new Gson().fromJson(new String(infoBytes, StandardCharsets.UTF_8), listType);
+            if (icons == null) icons = Collections.emptyList();
 
+            Map<String, List<IconInfo>> byRegistry = new HashMap<>();
+            for (IconInfo info : icons) {
+                if (info == null || info.registryName == null) continue;
+                info.extractNbtInfos();
+                byRegistry.computeIfAbsent(info.registryName, k -> new ArrayList<>(1))
+                    .add(info);
+            }
+
+            CRC32 crc = new CRC32();
+            crc.update(infoBytes);
+            String version = String.format("%08x", crc.getValue());
+
+            return new AtlasState(zip, byRegistry, version, icons.size());
         } catch (Exception e) {
             AE2WebIntegration.LOG.atError()
                 .withThrowable(e)
                 .log("Error while loading icon cache :");
-            return -1;
+            if (zip != null) {
+                try {
+                    zip.close();
+                } catch (IOException ignored) {}
+            }
+            return null;
         }
     }
 
     public static boolean isActive() {
-        return !loadedIcons.isEmpty();
+        AtlasState s = state;
+        return s != null && s.size > 0;
     }
 
-    private static byte[] readPngFromId(IconInfo id) {
+    /** Current atlas version, or null when no atlas is loaded. */
+    public static String getVersion() {
+        AtlasState s = state;
+        return s == null ? null : s.version;
+    }
+
+    /**
+     * Returns the icon key ("version/elementId") for the given stack, or null if no icon matches.
+     * Must be called from the server thread (reads the underlying ItemStack).
+     */
+    public static String getIconKey(final IItemStack stack) {
+        AtlasState s = state;
+        if (s == null || stack == null) return null;
+
+        int hash = stack.hashCode();
+        Integer elementId = resolvedIcons.get(hash);
+        if (elementId == null) {
+            IconInfo info = resolve(s, stack.web$getItemStack());
+            elementId = info == null ? NO_ICON : info.elementId;
+            resolvedIcons.put(hash, elementId);
+        }
+        return elementId == NO_ICON ? null : s.version + "/" + elementId;
+    }
+
+    /**
+     * Reads the PNG bytes of an atlas element. Thread-safe, can be called from HTTP threads.
+     *
+     * @return the PNG bytes, or null if the version does not match the loaded atlas or the element doesn't exist
+     */
+    public static byte[] readPng(final String version, final int elementId) {
+        AtlasState s = state;
+        if (s == null || !s.version.equals(version)) return null;
 
         try {
-            ZipEntry entry = zipFile.getEntry(id.elementId + ".png");
-            if (entry == null) {
-                AE2WebIntegration.LOG.atError()
-                    .log(
-                        "Icon info for {} link to PNG ID {},  but it cannot be found inside the ZIP file",
-                        id.registryName,
-                        id.elementId);
-                return null;
-            } else {
-                return readAllBytes(zipFile.getInputStream(entry));
+            ZipEntry entry = s.zip.getEntry(elementId + ".png");
+            if (entry == null) return null;
+            try (InputStream is = s.zip.getInputStream(entry)) {
+                return readAllBytes(is);
             }
         } catch (Exception e) {
-            AE2WebIntegration.LOG.atError()
+            // Can happen if the atlas is being reloaded concurrently
+            AE2WebIntegration.LOG.atDebug()
                 .withThrowable(e)
-                .log("Error while reading texture {} from zip", id.elementId);
+                .log("Error while reading texture {} from zip", elementId);
             return null;
         }
     }
 
-    public static byte[] getItemTexture(final ItemStack toSearch) {
+    private static IconInfo resolve(final AtlasState s, final ItemStack toSearch) {
+        if (toSearch == null || toSearch.getItem() == null
+            || toSearch.getItem()
+                .getRegistryName() == null)
+            return null;
+
         // Search with registry name
         String nameToSearch = toSearch.getItem()
             .getRegistryName()
             .toString();
-        List<IconInfo> listSearchByRegistry = loadedIcons.stream()
-            .filter(info -> info.registryName.equals(nameToSearch))
-            .collect(Collectors.toList());
+        List<IconInfo> listSearchByRegistry = s.byRegistry.get(nameToSearch);
 
-        if (listSearchByRegistry.isEmpty()) {
+        if (listSearchByRegistry == null || listSearchByRegistry.isEmpty()) {
             return null;
         } else if (listSearchByRegistry.size() == 1) {
-            return readPngFromId(listSearchByRegistry.get(0));
+            return listSearchByRegistry.get(0);
         }
 
         // Multiple elements have the same registry name, searching with damage value
-        List<IconInfo> listSearchByDamage = listSearchByRegistry.stream()
-            .filter(info -> info.damageValue == toSearch.getItemDamage())
-            .collect(Collectors.toList());
+        int damage = toSearch.getItemDamage();
+        List<IconInfo> listSearchByDamage = new ArrayList<>();
+        for (IconInfo info : listSearchByRegistry) {
+            if (info.damageValue == damage) listSearchByDamage.add(info);
+        }
 
         if (listSearchByDamage.isEmpty()) {
             // Instead of returning null, we return the first available texture by registry id
-            return readPngFromId(listSearchByRegistry.get(0));
+            return listSearchByRegistry.get(0);
         } else if (listSearchByDamage.size() == 1) {
-            return readPngFromId(listSearchByDamage.get(0));
+            return listSearchByDamage.get(0);
         }
 
         // Multiples textures share the same damage value, searching with NBT
         NBTTagCompound itemTags = toSearch.getTagCompound();
         if (itemTags == null) {
             // first element returned by damage
-            return readPngFromId(listSearchByDamage.get(0));
+            return listSearchByDamage.get(0);
         }
 
-        // Creating score for each element
-        Map<IconInfo, Integer> iconScoreMap = new HashMap<>();
-        listSearchByDamage.forEach(iconInfo -> iconScoreMap.put(iconInfo, 0));
-
-        // Evaluating each key and incrementing score on match
-        for (String tagKey : itemTags.getKeySet()) {
-            byte tagType = itemTags.getTagId(tagKey);
-            for (IconInfo iconInfo : iconScoreMap.keySet()) {
+        // Score each candidate by the number of matching NBT keys, keep the best one (first wins on ties)
+        IconInfo best = listSearchByDamage.get(0);
+        int bestScore = -1;
+        for (IconInfo iconInfo : listSearchByDamage) {
+            if (iconInfo.nbtInfos == null) {
+                if (bestScore < 0) {
+                    best = iconInfo;
+                    bestScore = 0;
+                }
+                continue;
+            }
+            int score = 0;
+            for (String tagKey : itemTags.getKeySet()) {
+                byte tagType = itemTags.getTagId(tagKey);
                 try {
                     if (compareValue(itemTags, iconInfo.nbtInfos, tagKey, tagType)) {
-                        iconScoreMap.put(iconInfo, iconScoreMap.get(iconInfo) + 1);
+                        score++;
                     }
                 } catch (Exception ignore) {
                     AE2WebIntegration.LOG.atWarn()
                         .withThrowable(ignore)
-                        .log(
-                            "Error while comparing NBT (key: {}) for item {}",
-                            tagKey,
-                            toSearch.getItem()
-                                .getRegistryName()
-                                .toString());
+                        .log("Error while comparing NBT (key: {}) for item {}", tagKey, nameToSearch);
                 }
+            }
+            if (score > bestScore) {
+                best = iconInfo;
+                bestScore = score;
             }
         }
 
-        // Getting the max score
-        IconInfo iconInfo = iconScoreMap.entrySet()
-            .stream()
-            .sorted((o1, o2) -> Integer.compare(o2.getValue(), o1.getValue()))
-            .map(Map.Entry::getKey)
-            .findFirst()
-            .orElse(listSearchByDamage.get(0));
-
-        return readPngFromId(iconInfo);
+        return best;
     }
 
     private static boolean compareValue(NBTTagCompound a, NBTTagCompound b, String key, byte type) {
@@ -241,18 +330,13 @@ public class IconCache {
         private NBTType() {}
     }
 
-    private static byte[] readAllBytes(final InputStream is) {
+    private static byte[] readAllBytes(final InputStream is) throws IOException {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
 
         byte[] buffer = new byte[8192];
         int len;
-
-        try {
-            while ((len = is.read(buffer)) != -1) {
-                out.write(buffer, 0, len);
-            }
-        } catch (IOException e) {
-            throw new RuntimeException(e);
+        while ((len = is.read(buffer)) != -1) {
+            out.write(buffer, 0, len);
         }
 
         return out.toByteArray();

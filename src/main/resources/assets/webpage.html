@@ -636,8 +636,6 @@
                 <br>
                 <input type="checkbox" name="showitemicon" id="showitemicon" onchange="changeShowItemIcon(this);"> <label for="showitemicon">Show item icons</label>
                 <br>
-                <button onclick="if(confirm('Are you sure you want to purge icons cache? This will result all icons to be redownloaded!')){ localStorage.clear(); location.reload(); }">Purge icon cache</button>
-                <br>
                 You are logged in as <span id="username" style="font-weight: bold;"></span> <br>
                 <button onclick="document.location.href='?logout'">LogOut</button>
             </section>
@@ -1218,31 +1216,17 @@
         setCurrentScreen(3);
         getCraftingHistory();
     }
-    function displayItemList(shouldFetchIcons = false){
+    function displayItemList(){
         let html = "<table>";
         let grid_i_max = settings.itemsPerRow;
         let grid_i = 0;
         html += "<tr>";
         let items = globalItemList;
-        let itemsNoIcon = [];
         for(let i = 0; i < items.length; i++){
             let item = items[i];
             if (!shouldDisplay(item))
                 continue;
-            let imgSrc = getIcon(item);
-            if (imgSrc === null){
-                itemsNoIcon.push(item);
-                imgSrc = '';
-            }
-            else {
-                imgSrc = "data:image/png;base64," + imgSrc;
-            }
-            if (settings.showItemIcon){
-                html += "<td class='storage'>" + formatItemName(item) + "<img src='" + imgSrc + "' /><br>Stored: " + formatNumber(item['quantity']) + (item['craftable'] ? '<br><button onclick="beginOrderingItem(' + item['hashcode'] + ');">order</button>' : '') + "</td>";
-            }
-            else {
-                html += "<td class='storage'>" + formatItemName(item) + "<br>Stored: " + formatNumber(item['quantity']) + (item['craftable'] ? '<br><button onclick="beginOrderingItem(' + item['hashcode'] + ');">order</button>' : '') + "</td>";
-            }
+            html += "<td class='storage'>" + formatItemName(item) + getIconHtml(item) + "<br>Stored: " + formatNumber(item['quantity']) + (item['craftable'] ? '<br><button onclick="beginOrderingItem(' + item['hashcode'] + ');">order</button>' : '') + "</td>";
             grid_i++;
             if(grid_i == grid_i_max){
                 html += "</tr><tr>";
@@ -1251,8 +1235,6 @@
         }
         html += "</tr></table>";
         document.getElementById("terminalcontent").innerHTML = html;
-        if (settings.showItemIcon && shouldFetchIcons && itemsNoIcon.length > 0)
-            fetchIcons(itemsNoIcon);
     }
     function getItemList(){
         if (selectedGrid == -1)
@@ -1269,7 +1251,7 @@
             data = data.data;
             globalItemList = data;
             sortItemList();
-            displayItemList(true);
+            displayItemList();
             popLoadingScreen(message);
         });
     }
@@ -1689,32 +1671,24 @@
         });
     }
 
-    function getIcon(item) {
-        let data = localStorage.getItem("itemIcon" + item['hashcode']);
-        if (data === null)
-            return null;
-        return data;
+    // Icons are plain PNG URLs: the browser only loads the visible ones (lazy) and caches them
+    // (the server marks them immutable, the atlas version is part of the URL).
+    function getIconHtml(item) {
+        if (!settings.showItemIcon || !item['icon'])
+            return '';
+        return "<img src='iconimg/" + item['icon'] + ".png' loading='lazy' decoding='async' width='32' height='32' onerror=\"this.style.visibility='hidden'\" />";
     }
 
-    function fetchIcons(items) {
-        let par = '';
-        for(let i = 0; i < items.length; i++){
-            par += items[i]['hashcode'] + ',';
-        }
-        $.getJSON('icon?items=' + par, function(data){
-            if (data.status !== "OK"){
-                showAlert(data.status + ": " + data.data);
-                return;
+    // Free the space used by the old base64 icon cache
+    (function cleanupLegacyIconCache(){
+        try {
+            for (let i = localStorage.length - 1; i >= 0; i--) {
+                let key = localStorage.key(i);
+                if (key && key.startsWith("itemIcon"))
+                    localStorage.removeItem(key);
             }
-            data = data.data;
-            console.log(data);
-            let items = data;
-            for(let i = 0; i < items.length; i++){
-                localStorage.setItem("itemIcon" + items[i]['hashcode'], items[i]['pngData']);
-            }
-            refreshDisplay();
-        });
-    }
+        } catch (e) {}
+    })();
 
     function autoRefresher(){
         setTimeout(autoRefresher, 10000);
